@@ -1,0 +1,552 @@
+"use client";
+
+import { useEffect, useState, useRef } from "react";
+import useSocket from "@/lib/socket";
+import { fetchCurrentUser, CurrentUser } from "@/lib/client-user";
+import { Notification, NotificationType } from "@/lib/types";
+import { useRouter } from "next/navigation";
+
+interface DBNotification {
+  id: string;
+  type: NotificationType;
+  read: boolean;
+  createdAt: string;
+  userId: string;
+  fromUserId: string;
+  friendshipId?: string | null;
+  pinId?: string | null;
+  fromUser: {
+    id: string;
+    username: string | null;
+    name: string | null;
+    image: string | null;
+  };
+  pin?: {
+    id: string;
+    imageUrl: string;
+  } | null;
+}
+
+export default function Notifications() {
+  const [notifications, setNotifications] = useState<Notification[]>([]);
+  const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [actionLoading, setActionLoading] = useState<string | null>(null);
+  const router = useRouter();
+
+  useEffect(() => {
+    async function loadCurrentUser() {
+      const user = await fetchCurrentUser();
+      setCurrentUser(user);
+    }
+    void loadCurrentUser();
+  }, []);
+
+  const socket = useSocket(currentUser?.id);
+
+  useEffect(() => {
+    async function fetchNotifications() {
+      if (!currentUser) return;
+
+      try {
+        const res = await fetch("/api/notifications");
+        if (res.ok) {
+          const data: DBNotification[] = await res.json();
+
+          const transformed: Notification[] = data.map((n) => ({
+            id: n.id,
+            Textcontent: getNotificationText(n.type),
+            Sender: {
+              userId: n.fromUser.id,
+              userName: n.fromUser.username || n.fromUser.name || "Someone",
+              userImage: n.fromUser.image || "",
+              userEmail: "",
+              userState: true,
+            },
+            PinImage: n.pin?.imageUrl || null,
+            fromUserId: n.fromUserId,
+            read: n.read,
+            type: n.type,
+            friendshipId: n.friendshipId,
+            pinId: n.pinId || n.pin?.id || null,
+          }));
+
+          const seen = new Set<string>();
+          const deduped = transformed.filter((n) => {
+            if (!n.id || seen.has(n.id)) return false;
+            seen.add(n.id);
+            return true;
+          });
+
+          setNotifications(deduped);
+
+          const hasUnread = data.some((n) => !n.read);
+          if (hasUnread) {
+            await fetch("/api/notifications", {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ markAll: true }),
+            });
+
+            setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+          }
+        }
+      } catch (err) {
+        console.error("Failed to fetch notifications", err);
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    fetchNotifications();
+  }, [currentUser]);
+
+  function getNotificationText(type: NotificationType): string {
+    switch (type) {
+      case "LIKE":
+        return "liked your post";
+      case "COMMENT":
+        return "commented on your post";
+      case "FRIEND_REQUEST":
+        return "sent you a friend request";
+      case "FRIEND_ACCEPTED":
+        return "is now your friend";
+      case "NEW_FOLLOWER":
+        return "started following you";
+      case "NEW_UNFOLLOWER":
+        return "unfollowed you";
+      default:
+        return "";
+    }
+  }
+
+  const handleNotificationClick = (item: Notification) => {
+    if ((item.type === "LIKE" || item.type === "COMMENT") && item.pinId) {
+      router.push(`/feed?pinId=${item.pinId}`);
+    } else if (
+      item.type === "FRIEND_REQUEST" ||
+      item.type === "FRIEND_ACCEPTED" ||
+      item.type === "NEW_FOLLOWER" ||
+      item.type === "NEW_UNFOLLOWER"
+    ) {
+      if (item.Sender.userId) {
+        router.push(`/feed/profile/${item.Sender.userId}`);
+      }
+    }
+  };
+
+  const handleAcceptFriendRequest = async (notification: Notification) => {
+    if (!currentUser || !notification.fromUserId) return;
+
+    const notifKey = notification.id || notification.fromUserId || "";
+    setActionLoading(notifKey);
+
+    try {
+      const res = await fetch("/api/friends/accept", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+
+        body: JSON.stringify({ fromUserId: notification.fromUserId }),
+      });
+
+      if (res.ok) {
+        setNotifications((prev) =>
+          prev.map((n) =>
+            n.id === notification.id || n.fromUserId === notification.fromUserId
+              ? {
+                  ...n,
+                  type: "FRIEND_ACCEPTED" as NotificationType,
+                  read: true,
+                }
+              : n,
+          ),
+        );
+
+        if (socket) {
+          const senderData = {
+            userId: currentUser.id,
+            userName: currentUser.username || currentUser.name,
+            userImage: currentUser.image || "",
+            userEmail: "",
+            userState: true,
+          };
+          socket.emit("newFriendRequest", {
+            notifReceiver: notification.fromUserId,
+            sender: senderData,
+          });
+        }
+      } else {
+        console.error("Accept failed:", res.status);
+      }
+    } catch (err) {
+      console.error("Failed to accept friend request", err);
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleDeclineFriendRequest = async (notification: Notification) => {
+    if (!notification.fromUserId) return;
+
+    const notifKey = notification.id || notification.fromUserId || "";
+    setActionLoading(notifKey);
+
+    try {
+      const res = await fetch("/api/friends/request", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ userId: notification.fromUserId }),
+      });
+
+      if (res.ok) {
+        setNotifications((prev) =>
+          prev.filter(
+            (n) =>
+              n.id !== notification.id &&
+              n.fromUserId !== notification.fromUserId,
+          ),
+        );
+      }
+    } catch (err) {
+      console.error("Failed to decline friend request", err);
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const isFetchingRef = useRef(false);
+
+  const fetchNotificationsFromDB = async () => {
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
+
+    try {
+      const res = await fetch("/api/notifications");
+      if (res.ok) {
+        const data: DBNotification[] = await res.json();
+
+        const transformed: Notification[] = data.map((n) => ({
+          id: n.id,
+          Textcontent: getNotificationText(n.type),
+          Sender: {
+            userId: n.fromUser.id,
+            userName: n.fromUser.username || n.fromUser.name || "Someone",
+            userImage: n.fromUser.image || "",
+            userEmail: "",
+            userState: true,
+          },
+          PinImage: n.pin?.imageUrl || null,
+          fromUserId: n.fromUserId,
+          read: n.read,
+          type: n.type,
+          friendshipId: n.friendshipId,
+          pinId: n.pinId || n.pin?.id || null,
+        }));
+
+        const seen = new Set<string>();
+        const deduped = transformed.filter((n) => {
+          if (!n.id || seen.has(n.id)) return false;
+          seen.add(n.id);
+          return true;
+        });
+        setNotifications(deduped);
+      }
+    } catch (err) {
+      console.error("Failed to fetch notifications", err);
+    } finally {
+      setTimeout(() => {
+        isFetchingRef.current = false;
+      }, 500);
+    }
+  };
+
+  useEffect(() => {
+    if (!socket || !currentUser) return;
+
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const handleAnyNotification = (...args: any[]) => {
+      console.log("Notification received:", args);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        fetchNotificationsFromDB();
+      }, 300);
+    };
+
+    socket.on("addLikeNotification", handleAnyNotification);
+    socket.on("addcommentNotification", handleAnyNotification);
+    socket.on("FriendRequestNotification", handleAnyNotification);
+    socket.on("NewFriendNotification", handleAnyNotification);
+    socket.on("followNotification", handleAnyNotification);
+    socket.on("unfollowNotification", handleAnyNotification);
+
+    const handleReconnect = () => {
+      console.log("Socket reconnected, refreshing notifications");
+      fetchNotificationsFromDB();
+    };
+    socket.on("connect", handleReconnect);
+
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      socket.off("addLikeNotification", handleAnyNotification);
+      socket.off("addcommentNotification", handleAnyNotification);
+      socket.off("FriendRequestNotification", handleAnyNotification);
+      socket.off("NewFriendNotification", handleAnyNotification);
+      socket.off("followNotification", handleAnyNotification);
+      socket.off("unfollowNotification", handleAnyNotification);
+      socket.off("connect", handleReconnect);
+    };
+  }, [socket, currentUser]);
+
+  const markAllAsRead = async () => {
+    try {
+      const res = await fetch("/api/notifications", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ markAll: true }),
+      });
+
+      if (res.ok) {
+        setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+      }
+    } catch (err) {
+      console.error("Failed to mark notifications as read", err);
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="flex h-full items-center justify-center">
+        <p className="text-gray-400">Loading notifications...</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-full flex-col gap-2">
+      {notifications.length > 0 && (
+        <div className="flex justify-end mb-2">
+          <button
+            onClick={markAllAsRead}
+            className="text-sm text-red-500 hover:text-red-600 transition-colors"
+          >
+            Mark all as read
+          </button>
+        </div>
+      )}
+
+      {notifications.length === 0 ? (
+        <p className="text-sm text-gray-400">No notifications yet.</p>
+      ) : (
+        notifications.map((item, index) => (
+          <div key={item.id ?? index}>
+            {item.type === "LIKE" && (
+              <div
+                onClick={() => handleNotificationClick(item)}
+                className={`flex items-center justify-between rounded-2xl p-4 shadow-sm hover:shadow-md transition-shadow border cursor-pointer ${item.read ? "bg-gray-50 border-gray-100" : "bg-white border-gray-300"}`}
+              >
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-red-100 font-semibold text-red-500 overflow-hidden">
+                    {item.Sender.userImage ? (
+                      <img
+                        src={item.Sender.userImage}
+                        alt="avatar"
+                        className="h-10 w-10 object-cover"
+                      />
+                    ) : (
+                      (item.Sender.userName?.charAt(0).toUpperCase() ?? "S")
+                    )}
+                  </div>
+                  <p className="text-sm text-gray-700">
+                    <span className="font-semibold text-gray-900">
+                      {item.Sender.userName ?? "Someone"}
+                    </span>{" "}
+                    liked your post
+                  </p>
+                </div>
+                {item.PinImage && (
+                  <img
+                    src={item.PinImage}
+                    alt="liked pin"
+                    className="h-14 w-14 rounded-lg border border-gray-200 object-cover"
+                  />
+                )}
+              </div>
+            )}
+
+            {item.type === "COMMENT" && (
+              <div
+                onClick={() => handleNotificationClick(item)}
+                className={`flex items-center justify-between rounded-2xl p-4 shadow-sm hover:shadow-md transition-shadow border cursor-pointer ${item.read ? "bg-gray-50 border-gray-100" : "bg-white border-gray-300"}`}
+              >
+                <div className="flex max-w-[80%] items-start gap-3">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-green-100 font-semibold text-green-600 overflow-hidden">
+                    {item.Sender.userImage ? (
+                      <img
+                        src={item.Sender.userImage}
+                        alt="avatar"
+                        className="h-10 w-10 object-cover"
+                      />
+                    ) : (
+                      (item.Sender.userName?.charAt(0).toUpperCase() ?? "S")
+                    )}
+                  </div>
+                  <div className="flex flex-col">
+                    <p className="text-sm text-gray-700">
+                      <span className="font-semibold text-gray-900">
+                        {item.Sender.userName ?? "Someone"}
+                      </span>{" "}
+                      commented on your post
+                    </p>
+                    {item.Commentaire && (
+                      <p className="mt-1 rounded-lg bg-gray-100 px-3 py-2 text-sm text-gray-600">
+                        {item.Commentaire}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                {item.PinImage && (
+                  <img
+                    src={item.PinImage}
+                    alt="commented pin"
+                    className="h-14 w-14 rounded-lg border border-gray-200 object-cover"
+                  />
+                )}
+              </div>
+            )}
+
+            {item.type === "FRIEND_REQUEST" && (
+              <div
+                className={`flex items-center justify-between rounded-2xl p-4 shadow-sm hover:shadow-md transition-shadow border cursor-pointer ${item.read ? "bg-gray-50 border-gray-100" : "bg-white border-gray-300"}`}
+              >
+                <div
+                  className="flex items-center gap-3 cursor-pointer"
+                  onClick={() => handleNotificationClick(item)}
+                >
+                  <div className="w-10 h-10 rounded-full bg-gray-100 flex items-center justify-center text-sm font-semibold text-red-500 overflow-hidden">
+                    {item.Sender.userImage ? (
+                      <img
+                        src={item.Sender.userImage}
+                        alt="avatar"
+                        className="h-10 w-10 object-cover"
+                      />
+                    ) : (
+                      (item.Sender.userName?.charAt(0).toUpperCase() ?? "S")
+                    )}
+                  </div>
+                  <p className="text-sm text-gray-700">
+                    <span className="font-semibold text-gray-900">
+                      {item.Sender.userName ?? "Someone"}
+                    </span>{" "}
+                    sent you a friend request
+                  </p>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    className="rounded-lg bg-green-500 hover:bg-[#ffe5e5] transition-colors px-3 py-1.5 text-sm font-medium text-white"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleAcceptFriendRequest(item);
+                    }}
+                  >
+                    Accept
+                  </button>
+                  <button
+                    className="rounded-lg bg-gray-100 hover:bg-[#ffe5e5] transition-colors px-3 py-1.5 text-sm font-medium text-gray-700"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleDeclineFriendRequest(item);
+                    }}
+                  >
+                    Decline
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {item.type === "FRIEND_ACCEPTED" && (
+              <div
+                onClick={() => handleNotificationClick(item)}
+                className={`flex items-center justify-between rounded-2xl p-4 shadow-sm hover:shadow-md transition-shadow border cursor-pointer ${item.read ? "bg-gray-50 border-gray-100" : "bg-white border-gray-300"}`}
+              >
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-gray-100 font-semibold text-red-500 overflow-hidden">
+                    {item.Sender.userImage ? (
+                      <img
+                        src={item.Sender.userImage}
+                        alt="avatar"
+                        className="h-10 w-10 object-cover"
+                      />
+                    ) : (
+                      (item.Sender.userName?.charAt(0).toUpperCase() ?? "S")
+                    )}
+                  </div>
+                  <p className="text-sm text-gray-700">
+                    <span className="font-semibold text-gray-900">
+                      {item.Sender.userName ?? "Someone"}
+                    </span>{" "}
+                    is now your friend
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {item.type === "NEW_FOLLOWER" && (
+              <div
+                onClick={() => handleNotificationClick(item)}
+                className={`flex items-center justify-between rounded-2xl p-4 shadow-sm hover:shadow-md transition-shadow border cursor-pointer ${item.read ? "bg-gray-50 border-gray-100" : "bg-white border-gray-300"}`}
+              >
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-gray-100 font-semibold text-red-500 overflow-hidden">
+                    {item.Sender.userImage ? (
+                      <img
+                        src={item.Sender.userImage}
+                        alt="avatar"
+                        className="h-10 w-10 object-cover"
+                      />
+                    ) : (
+                      (item.Sender.userName?.charAt(0).toUpperCase() ?? "S")
+                    )}
+                  </div>
+                  <p className="text-sm text-gray-700">
+                    <span className="font-semibold text-gray-900">
+                      {item.Sender.userName ?? "Someone"}
+                    </span>{" "}
+                    started following you
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {item.type === "NEW_UNFOLLOWER" && (
+              <div
+                onClick={() => handleNotificationClick(item)}
+                className={`flex items-center justify-between rounded-2xl p-4 shadow-sm hover:shadow-md transition-shadow border cursor-pointer ${item.read ? "bg-gray-50 border-gray-100" : "bg-white border-gray-300"}`}
+              >
+                <div className="flex items-center gap-3">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-full bg-gray-100 font-semibold text-gray-600 overflow-hidden">
+                    {item.Sender.userImage ? (
+                      <img
+                        src={item.Sender.userImage}
+                        alt="avatar"
+                        className="h-10 w-10 object-cover"
+                      />
+                    ) : (
+                      (item.Sender.userName?.charAt(0).toUpperCase() ?? "S")
+                    )}
+                  </div>
+                  <p className="text-sm text-gray-700">
+                    <span className="font-semibold text-gray-900">
+                      {item.Sender.userName ?? "Someone"}
+                    </span>{" "}
+                    unfollowed you
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
+        ))
+      )}
+    </div>
+  );
+}
